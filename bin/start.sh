@@ -26,6 +26,7 @@ cleanup() {
     echo "Cleanup..." >> "$LOG"
     iptables -D INPUT -p tcp --dport 8080 -j ACCEPT 2>> "$LOG"
     iptables -D INPUT -p tcp --dport 2222 -j ACCEPT 2>> "$LOG"
+    killall -CONT pillowd 2>> "$LOG" || true
     killall -CONT awesome 2>> "$LOG"
     lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>> "$LOG"
     eips -f
@@ -44,6 +45,8 @@ usleep 250000
 
 echo "Stopping awesome..." >> "$LOG"
 killall -STOP awesome 2>> "$LOG"
+# Also suspend pillowd to prevent status bar (clock/wifi/battery) updates.
+killall -STOP pillowd 2>> "$LOG" || true
 usleep 250000
 
 # Disable power button suspend (max77696-onkey)

@@ -1,10 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+
+	_ "golang.org/x/image/webp"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -100,6 +110,235 @@ func serverName(g map[string]interface{}) string {
 	return "?"
 }
 
+func guildIconURL(g map[string]interface{}) string {
+	id, _ := g["id"].(string)
+	icon, _ := g["icon"].(string)
+	if id == "" || icon == "" {
+		return ""
+	}
+	ext := "png"
+	if strings.HasPrefix(icon, "a_") {
+		ext = "png" // animated gif exists but png first frame is fine
+	}
+	return fmt.Sprintf("https://cdn.discordapp.com/icons/%s/%s.%s?size=64", id, icon, ext)
+}
+
+func fetchIcon(url string) image.Image {
+	if url == "" {
+		return nil
+	}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("[ICON] fetch fail: %v", err)
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		log.Printf("[ICON] status %d for %s", resp.StatusCode, url)
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil
+	}
+	img, _, err := image.Decode(bytes.NewReader(b))
+	if err != nil {
+		log.Printf("[ICON] decode fail: %v", err)
+		return nil
+	}
+	return img
+}
+
+func authorAvatarURLFromMsg(msg map[string]interface{}) (authorID string, url string) {
+	a, ok := msg["author"].(map[string]interface{})
+	if !ok {
+		return "", ""
+	}
+	authorID, _ = a["id"].(string)
+	av, _ := a["avatar"].(string)
+	if authorID != "" && av != "" {
+		url = fmt.Sprintf("https://cdn.discordapp.com/avatars/%s/%s.png?size=64", authorID, av)
+	}
+	return
+}
+
+func messageMediaURLs(msg map[string]interface{}) []string {
+	var urls []string
+	seen := map[string]bool{}
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] {
+			return
+		}
+		seen[u] = true
+		urls = append(urls, u)
+	}
+	// attachments
+	if atts, ok := msg["attachments"].([]interface{}); ok {
+		for _, it := range atts {
+			a, ok := it.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			ct, _ := a["content_type"].(string)
+			u, _ := a["url"].(string)
+			proxy, _ := a["proxy_url"].(string)
+			name, _ := a["filename"].(string)
+			lowerName := strings.ToLower(name)
+			isImage := strings.HasPrefix(ct, "image/") ||
+				strings.HasSuffix(lowerName, ".png") || strings.HasSuffix(lowerName, ".jpg") ||
+				strings.HasSuffix(lowerName, ".jpeg") || strings.HasSuffix(lowerName, ".gif") || strings.HasSuffix(lowerName, ".webp")
+			if !isImage {
+				// also check width
+				if _, ok := a["width"]; !ok {
+					continue
+				}
+			}
+			// prefer proxy_url with size for discord CDN
+			if proxy != "" && strings.Contains(proxy, "cdn.discordapp.com") {
+				if strings.Contains(proxy, "?") {
+					add(proxy + "&width=320&height=320")
+				} else {
+					add(proxy + "?width=320&height=320")
+				}
+			} else if u != "" {
+				add(u)
+			}
+		}
+	}
+	// embeds
+	if embeds, ok := msg["embeds"].([]interface{}); ok {
+		for _, it := range embeds {
+			e, ok := it.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			for _, key := range []string{"image", "thumbnail"} {
+				if obj, ok := e[key].(map[string]interface{}); ok {
+					if proxy, _ := obj["proxy_url"].(string); proxy != "" {
+						if strings.Contains(proxy, "?") {
+							add(proxy + "&width=320&height=320")
+						} else {
+							add(proxy + "?width=320&height=320")
+						}
+					} else if u, _ := obj["url"].(string); u != "" {
+						add(u)
+					}
+				}
+			}
+		}
+	}
+	// stickers
+	if stickers, ok := msg["sticker_items"].([]interface{}); ok {
+		for _, it := range stickers {
+			s, ok := it.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			sid, _ := s["id"].(string)
+			format, _ := s["format_type"].(float64)
+			if sid == "" {
+				continue
+			}
+			// format 1=PNG,2=APNG,3=Lottie,4=GIF
+			if int(format) == 3 {
+				// lottie not supported
+				continue
+			}
+			add(fmt.Sprintf("https://media.discordapp.net/stickers/%s.png?size=160", sid))
+		}
+	}
+	// limit
+	if len(urls) > 2 {
+		urls = urls[:2]
+	}
+	return urls
+}
+
+func messageMediaPendingMap(msgs []map[string]interface{}) map[string]int {
+	pending := map[string]int{}
+	for i, msg := range msgs {
+		if i >= 12 { // same cap as fetch
+			break
+		}
+		mid, _ := msg["id"].(string)
+		urls := messageMediaURLs(msg)
+		if mid != "" && len(urls) > 0 {
+			pending[mid] = len(urls)
+		}
+	}
+	return pending
+}
+
+func fetchMessageAssets(msgs []map[string]interface{}) (map[string]image.Image, map[string][]image.Image) {
+	avatars := map[string]image.Image{}
+	media := map[string][]image.Image{}
+
+	// collect unique avatar URLs
+	type avatarJob struct {
+		id  string
+		url string
+	}
+	var avatarJobs []avatarJob
+	seenA := map[string]bool{}
+	type mediaJob struct {
+		msgID string
+		urls  []string
+	}
+	var mediaJobs []mediaJob
+
+	for _, msg := range msgs {
+		aid, aurl := authorAvatarURLFromMsg(msg)
+		if aid != "" && aurl != "" && !seenA[aid] {
+			seenA[aid] = true
+			avatarJobs = append(avatarJobs, avatarJob{id: aid, url: aurl})
+		}
+		mid, _ := msg["id"].(string)
+		urls := messageMediaURLs(msg)
+		if mid != "" && len(urls) > 0 {
+			mediaJobs = append(mediaJobs, mediaJob{msgID: mid, urls: urls})
+		}
+	}
+
+	// avatars
+	for i, j := range avatarJobs {
+		if i >= 30 { // cap
+			break
+		}
+		img := fetchIcon(j.url)
+		if img != nil {
+			avatars[j.id] = img
+		}
+	}
+	// media
+	for i, j := range mediaJobs {
+		if i >= 12 { // cap to avoid memory blowup
+			break
+		}
+		var imgs []image.Image
+		for _, u := range j.urls {
+			img := fetchIcon(u)
+			if img != nil {
+				imgs = append(imgs, img)
+			}
+		}
+		if len(imgs) > 0 {
+			media[j.msgID] = imgs
+		}
+	}
+	return avatars, media
+}
+
 func channelName(c map[string]interface{}) string {
 	if n, ok := c["name"].(string); ok {
 		return "#" + n
@@ -119,6 +358,25 @@ func dmDisplayName(ch map[string]interface{}) string {
 		}
 	}
 	return "DM"
+}
+
+func dmAvatarURL(ch map[string]interface{}) string {
+	// group DM icon
+	if icon, ok := ch["icon"].(string); ok && icon != "" {
+		if id, _ := ch["id"].(string); id != "" {
+			return fmt.Sprintf("https://cdn.discordapp.com/channel-icons/%s/%s.png?size=64", id, icon)
+		}
+	}
+	if recipients, ok := ch["recipients"].([]interface{}); ok && len(recipients) > 0 {
+		if r, ok := recipients[0].(map[string]interface{}); ok {
+			id, _ := r["id"].(string)
+			avatar, _ := r["avatar"].(string)
+			if id != "" && avatar != "" {
+				return fmt.Sprintf("https://cdn.discordapp.com/avatars/%s/%s.png?size=64", id, avatar)
+			}
+		}
+	}
+	return ""
 }
 
 func main() {
@@ -291,11 +549,13 @@ func main() {
 	}
 
 	type state struct {
-		guilds    []map[string]interface{}
-		dms       []map[string]interface{}
-		channels  map[string][]map[string]interface{}
-		selDM     bool
-		selServer int
+		guilds      []map[string]interface{}
+		dms         []map[string]interface{}
+		dmIcons     []image.Image
+		channels    map[string][]map[string]interface{}
+		serverIcons []image.Image
+		selDM       bool
+		selServer   int
 	}
 
 	app := ui.NewApp(disp)
@@ -388,9 +648,10 @@ func main() {
 			serverNames[i] = serverName(g)
 		}
 		return map[string]interface{}{
-			"servers":     serverNames,
-			"selected_dm": st.selDM,
-			"server_idx":  st.selServer,
+			"servers":      serverNames,
+			"server_icons": st.serverIcons,
+			"selected_dm":  st.selDM,
+			"server_idx":   st.selServer,
 			"on_dm_click": func() {
 				st.selDM = true
 				showDMs()
@@ -446,18 +707,28 @@ func main() {
 				dms = nil
 			}
 			st.dms = dms
-			items := make([]string, len(dms))
-			for i, ch := range dms {
-				items[i] = dmDisplayName(ch)
+			st.dmIcons = make([]image.Image, len(st.dms))
+
+			buildDMContext := func() []ui.ContextItem {
+				items := make([]ui.ContextItem, 0, len(st.dms))
+				for i, ch := range st.dms {
+					var icon image.Image
+					if i < len(st.dmIcons) {
+						icon = st.dmIcons[i]
+					}
+					items = append(items, ui.ContextItem{
+						ID:    fmt.Sprint(ch["id"]),
+						Label: dmDisplayName(ch),
+						Icon:  icon,
+						Kind:  "dm",
+					})
+				}
+				return items
 			}
-			if len(items) == 0 {
-				items = []string{"(no conversations)"}
-			}
-			args := sidebarArgs()
-			args["title"] = "Direct Messages"
-			args["items"] = items
-			args["on_select"] = func(idx int) {
-				if idx >= len(st.dms) {
+
+			var selectDM func(int)
+			selectDM = func(idx int) {
+				if idx < 0 || idx >= len(st.dms) {
 					return
 				}
 				dmID, _ := st.dms[idx]["id"].(string)
@@ -473,14 +744,52 @@ func main() {
 					for l, r := 0, len(msgs)-1; l < r; l, r = l+1, r-1 {
 						msgs[l], msgs[r] = msgs[r], msgs[l]
 					}
+					avatars, media := fetchMessageAssets(msgs)
 					msgArgs := sidebarArgs()
 					msgArgs["title"] = dmName
 					msgArgs["messages"] = msgs
+					msgArgs["avatar_imgs"] = avatars
+					msgArgs["media_imgs"] = media
+					msgArgs["context_title"] = "Direct Messages"
+					msgArgs["context_items"] = buildDMContext()
+					msgArgs["context_selected"] = idx
+					msgArgs["on_context_select"] = func(i int) { selectDM(i) }
 					msgArgs["on_back"] = func() { showDMs() }
 					app.Show("messages", msgArgs)
 				}()
 			}
+
+			args := sidebarArgs()
+			args["title"] = "Direct Messages"
+			args["context_title"] = "Direct Messages"
+			args["context_items"] = buildDMContext()
+			args["on_context_select"] = func(i int) { selectDM(i) }
 			app.Show("home", args)
+
+			// Fetch DM avatars in background
+			go func() {
+				changed := false
+				for i, ch := range st.dms {
+					url := dmAvatarURL(ch)
+					if url == "" {
+						continue
+					}
+					img := fetchIcon(url)
+					if img != nil {
+						st.dmIcons[i] = img
+						changed = true
+					}
+				}
+				if changed {
+					// Refresh DM list with avatars if still on home screen.
+					args2 := sidebarArgs()
+					args2["title"] = "Direct Messages"
+					args2["context_title"] = "Direct Messages"
+					args2["context_items"] = buildDMContext()
+					args2["on_context_select"] = func(i int) { selectDM(i) }
+					app.Show("home", args2)
+				}
+			}()
 		}()
 	}
 
@@ -508,25 +817,27 @@ func main() {
 				}
 			}
 
-			items := make([]string, len(textChannels))
-			chIDs := make([]string, len(textChannels))
-			for i, c := range textChannels {
-				items[i] = channelName(c)
-				chIDs[i], _ = c["id"].(string)
+			ctxItems := make([]ui.ContextItem, 0, len(textChannels))
+			chIDs := make([]string, 0, len(textChannels))
+			chNames := make([]string, 0, len(textChannels))
+			for _, c := range textChannels {
+				id, _ := c["id"].(string)
+				name := channelName(c)
+				chIDs = append(chIDs, id)
+				chNames = append(chNames, name)
+				ctxItems = append(ctxItems, ui.ContextItem{ID: id, Label: name, Kind: "channel"})
 			}
-			if len(items) == 0 {
-				items = []string{"(no text channels)"}
+			if len(ctxItems) == 0 {
+				ctxItems = append(ctxItems, ui.ContextItem{Label: "(no text channels)", Kind: "channel"})
 			}
 
-			args := sidebarArgs()
-			args["title"] = gname
-			args["items"] = items
-			args["on_select"] = func(idx int) {
-				if idx >= len(chIDs) {
+			var selectChannel func(int)
+			selectChannel = func(idx int) {
+				if idx < 0 || idx >= len(chIDs) {
 					return
 				}
 				cid := chIDs[idx]
-				cname := items[idx]
+				cname := chNames[idx]
 				showLoading("Loading messages...")
 				go func() {
 					msgs, err := client.GetMessages(cid, 50, "")
@@ -538,13 +849,27 @@ func main() {
 					for l, r := 0, len(msgs)-1; l < r; l, r = l+1, r-1 {
 						msgs[l], msgs[r] = msgs[r], msgs[l]
 					}
+					avatars, media := fetchMessageAssets(msgs)
 					msgArgs := sidebarArgs()
 					msgArgs["title"] = cname
 					msgArgs["messages"] = msgs
+					msgArgs["avatar_imgs"] = avatars
+					msgArgs["media_imgs"] = media
+					msgArgs["context_title"] = gname
+					msgArgs["context_items"] = ctxItems
+					msgArgs["context_selected"] = idx
+					msgArgs["on_context_select"] = func(i int) { selectChannel(i) }
 					msgArgs["on_back"] = func() { showChannels(guildIdx) }
 					app.Show("messages", msgArgs)
 				}()
 			}
+
+			args := sidebarArgs()
+			args["title"] = gname
+			args["context_title"] = gname
+			args["context_items"] = ctxItems
+			args["context_selected"] = -1
+			args["on_context_select"] = func(i int) { selectChannel(i) }
 			app.Show("home", args)
 		}()
 	}
@@ -554,6 +879,39 @@ func main() {
 		log.Printf("[MAIN] get guilds fail: %v", err)
 	}
 	st.guilds = guilds
+	st.serverIcons = make([]image.Image, len(st.guilds))
+
+	// Fetch guild icons in background; redraw once when done.
+	go func() {
+		type res struct {
+			i   int
+			img image.Image
+		}
+		ch := make(chan res, len(st.guilds))
+		pending := 0
+		for i, g := range st.guilds {
+			url := guildIconURL(g)
+			if url == "" {
+				continue
+			}
+			pending++
+			go func(idx int, u string) {
+				ch <- res{i: idx, img: fetchIcon(u)}
+			}(i, url)
+		}
+		changed := false
+		for n := 0; n < pending; n++ {
+			r := <-ch
+			if r.img != nil && r.i >= 0 && r.i < len(st.serverIcons) {
+				st.serverIcons[r.i] = r.img
+				changed = true
+			}
+		}
+		if changed {
+			app.Redraw()
+		}
+	}()
+
 	st.selDM = true
 	showDMs()
 
